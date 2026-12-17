@@ -15,6 +15,19 @@
 - 添加字库前评估 Flash 与内部 RAM 影响；ESP32-C3 无 PSRAM。
 - 不提交许可不允许分发的字库。
 
+台湾电台应用内置三个 [jf open huninn 2.1](https://github.com/justfont/open-huninn-font)
+（粉圆体，SIL Open Font License 1.1，见 [`fonts/LICENSE-jf-openhuninn.txt`](fonts/LICENSE-jf-openhuninn.txt)）
+繁体中文子集，使用 `lv_font_conv` 生成（4 bpp，不压缩）：
+
+| 文件 | 字号 | 字符 |
+| --- | --- | --- |
+| `fonts/tw_font_16.c` | 16 px | ASCII + 应用源码中所有非 ASCII 字符 + Big5 标点与常用字（共 5,725 个非 ASCII 字符），使多数繁体中文 Wi-Fi 名称能够显示 |
+| `fonts/tw_font_20.c` | 20 px | ASCII + 应用自身用到的字符（列于 `fonts/tw_charset.txt`） |
+| `fonts/tw_font_28.c` | 28 px | 与 20 px 字库相同，用于电台名称 |
+
+三个字库都放在 Flash（合计约 1 MB），除 LVGL 字形缓存外不占用内部 RAM。
+Wi-Fi 名称会经过 `ui_sanitize()` 过滤，16 px 字库缺少的字符显示为 `?`。
+
 ## 图片（images）
 
 可复用的源图与生成的显示资产放在 `images/`。

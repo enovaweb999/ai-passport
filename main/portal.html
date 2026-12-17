@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>台灣電台 Wi-Fi 設定</title>
+<style>
+:root{--bg:#0e1726;--card:#18243a;--ink:#f4ead8;--muted:#9fb0c8;--amber:#ffb547;--bad:#ff7a6b;--ok:#7be0a4}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.6 -apple-system,"PingFang TC","Noto Sans TC","Microsoft JhengHei",sans-serif}
+main{max-width:420px;margin:0 auto;padding:28px 20px 40px}
+h1{font-size:24px;margin:0 0 4px;letter-spacing:.04em}
+.sub{color:var(--muted);margin:0 0 24px}
+.card{background:var(--card);border-radius:16px;padding:20px}
+label{display:block;font-weight:600;margin:16px 0 6px}
+label:first-child{margin-top:0}
+select,input{width:100%;font:inherit;color:var(--ink);background:#0e1726;border:1px solid #33435f;border-radius:10px;padding:12px}
+select:focus,input:focus{outline:2px solid var(--amber);border-color:transparent}
+.row{display:flex;gap:8px}
+.row input{flex:1}
+.row button{flex:none;width:auto;padding:0 14px;background:#33435f;color:var(--ink)}
+button{width:100%;font:inherit;font-weight:700;border:0;border-radius:12px;padding:14px;margin-top:22px;background:var(--amber);color:#2b1a00}
+button:disabled{opacity:.5}
+.hint{color:var(--muted);font-size:14px;margin:6px 0 0}
+#msg{margin-top:18px;padding:14px;border-radius:12px;display:none}
+#msg.wait{display:block;background:#22314d}
+#msg.bad{display:block;background:#3a1f25;color:var(--bad)}
+#msg.ok{display:block;background:#173528;color:var(--ok)}
+.hide{display:none}
+</style>
+</head>
+<body>
+<main>
+<h1>台灣電台</h1>
+<p class="sub">讓工牌連上家裡的 Wi-Fi，就能開始聽電台。</p>
+<form id="f" class="card" method="post" action="/save">
+<label for="ssid">選擇 Wi-Fi</label>
+<select id="ssid" name="ssid">
+<!--OPTIONS-->
+<option value="">其他（自己輸入名稱）</option>
+</select>
+<div id="manual" class="hide">
+<label for="ssid_text">Wi-Fi 名稱</label>
+<input id="ssid_text" name="ssid_text" maxlength="32" autocomplete="off" autocapitalize="off" spellcheck="false">
+</div>
+<div id="pw">
+<label for="pass">密碼</label>
+<div class="row">
+<input id="pass" name="pass" type="password" maxlength="64" autocomplete="off" autocapitalize="off" spellcheck="false">
+<button type="button" id="eye">顯示</button>
+</div>
+<p class="hint">只支援 2.4 GHz 的 Wi-Fi。密碼只存在工牌裡。</p>
+</div>
+<button id="go" type="submit">連線</button>
+<div id="msg"></div>
+</form>
+</main>
+<script>
+(function(){
+var f=document.getElementById('f'),sel=document.getElementById('ssid'),manual=document.getElementById('manual'),
+pw=document.getElementById('pw'),pass=document.getElementById('pass'),eye=document.getElementById('eye'),
+go=document.getElementById('go'),msg=document.getElementById('msg'),timer=null,tries=0;
+var ERR={no_ssid:'請選擇或輸入 Wi-Fi 名稱。',ssid_long:'Wi-Fi 名稱太長了。',pass_short:'密碼至少要 8 個字元。',
+pass_long:'密碼太長了。',encoding:'資料格式有誤，請重新輸入。',size:'資料太長了。',busy:'工牌正在忙，請稍後再試。'};
+for(var i=0;i<sel.options.length;i++){var o=sel.options[i];if(o.value){o.text=o.text+'  '+['','▂','▂▄','▂▄▆'][+o.getAttribute('data-bars')||1]+(o.getAttribute('data-open')==='1'?'  (免密碼)':'');}}
+function sync(){var o=sel.options[sel.selectedIndex];manual.className=sel.value?'hide':'';
+pw.className=(o&&o.getAttribute('data-open')==='1')?'hide':'';}
+sel.addEventListener('change',sync);sync();
+eye.addEventListener('click',function(){var s=pass.type==='password';pass.type=s?'text':'password';eye.textContent=s?'隱藏':'顯示';});
+function show(cls,text){msg.className=cls;msg.textContent=text;}
+function poll(){fetch('/status',{cache:'no-store'}).then(function(r){return r.json();}).then(function(s){
+if(s.state==='ok'){clearInterval(timer);show('ok','連線成功！工牌開始播放了，可以關掉這個頁面。');return;}
+if(s.state==='failed'){clearInterval(timer);go.disabled=false;show('bad','連不上「'+s.ssid+'」。請確認密碼，以及這是 2.4 GHz 的 Wi-Fi，再試一次。');return;}
+}).catch(function(){if(++tries>8){clearInterval(timer);show('ok','手機和工牌的連線中斷了。如果工牌畫面已經開始播放，就是設定成功了。');}});}
+f.addEventListener('submit',function(e){e.preventDefault();
+var name=sel.value||document.getElementById('ssid_text').value;
+if(!name){show('bad',ERR.no_ssid);return;}
+go.disabled=true;show('wait','工牌正在連線到「'+name+'」，請稍等，也可以看工牌畫面…');
+fetch('/save',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(new FormData(f)).toString()})
+.then(function(r){return r.json();}).then(function(j){
+if(!j.ok){go.disabled=false;show('bad',ERR[j.err]||'設定失敗，請再試一次。');return;}
+tries=0;clearInterval(timer);timer=setInterval(poll,1500);
+}).catch(function(){go.disabled=false;show('bad','送不出去，請確認手機還連在工牌的 Wi-Fi 上。');});});
+})();
+</script>
+</body>
+</html>

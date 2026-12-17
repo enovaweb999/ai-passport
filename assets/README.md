@@ -17,6 +17,21 @@ Store reusable font files and generated font sources in `fonts/`.
 - Check Flash and internal-RAM impact before adding a font; the ESP32-C3 has no PSRAM.
 - Do not commit fonts whose license does not permit redistribution.
 
+The Taiwan radio app bundles three Traditional Chinese subsets of
+[jf open huninn 2.1](https://github.com/justfont/open-huninn-font) (SIL Open Font License 1.1, see
+[`fonts/LICENSE-jf-openhuninn.txt`](fonts/LICENSE-jf-openhuninn.txt)), generated with
+`lv_font_conv` (4 bpp, uncompressed):
+
+| File | Size | Characters |
+| --- | --- | --- |
+| `fonts/tw_font_16.c` | 16 px | ASCII + every non-ASCII character in the app sources + Big5 punctuation and level-1 hanzi (5,725 non-ASCII), so most Traditional Chinese Wi-Fi names display |
+| `fonts/tw_font_20.c` | 20 px | ASCII + the app's own characters (listed in `fonts/tw_charset.txt`) |
+| `fonts/tw_font_28.c` | 28 px | Same set as the 20 px font, for station names |
+
+All three live in Flash (about 1 MB together); none uses internal RAM beyond
+LVGL's glyph cache. Wi-Fi names are filtered through `ui_sanitize()`, which
+shows `?` for any character the 16 px font lacks.
+
 ## Images
 
 Store reusable source images and generated display assets in `images/`.

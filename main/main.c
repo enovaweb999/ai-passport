@@ -1,279 +1,366 @@
-// main/main.c —— FoloToy AI Passport BSP 驱动参考示例:初始化 + 菜单 + 按键分发。
+// main/main.c - 台灣電台: Taiwan internet radio for the FoloToy AI Passport.
 //
-// 按键语义(全局统一):
-//   上/下 短按   菜单中=移动选中项;演示页中=该页自定义
-//   确定  短按   菜单中=进入选中项;演示页中=该页自定义
-//   确定  长按   演示页中=返回菜单(由本文件统一拦截)
-#include "bsp_i2c.h"
-#include "bsp_display.h"
-#include "bsp_button.h"
+// Keys (player): UP / DOWN = previous / next station, hold UP / DOWN = volume,
+// OK = pause / resume, long OK = menu (Wi-Fi setup, about).
+// First boot (no saved Wi-Fi): the badge opens the open hotspot 台灣電台-XXXX
+// with a web form for the home Wi-Fi; nothing else leaves the badge.
+//
+// Threads: button callbacks, timers, Wi-Fi / web form / player events only
+// enqueue; one input task runs rl_handle(), redraws under bsp_lvgl_lock() and
+// then starts the slow work (network, player, NVS) without holding the lock.
+//
+// Build variants (CMake -D): TW_RADIO_PREVIEW=1 cycles fake screens on any key
+// for simulator screenshots (no network, no audio); TW_RADIO_SIM=1 joins the
+// simulator's virtual Wi-Fi when nothing is saved (see settings.c).
+#include <string.h>
+
 #include "bsp_audio.h"
 #include "bsp_battery.h"
-#include "bsp_pins.h"      // 错误日志里要打印 BSP_LCD_* 引脚号
-#include "demo.h"
-#include "demo_navigation.h"
-#include "key_guard.h"
-#include "ui_pixel.h"
-#include "lvgl.h"
+#include "bsp_button.h"
+#include "bsp_display.h"
+#include "bsp_i2c.h"
+#include "bsp_pins.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_sleep.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
+#include "key_guard.h"
+#include "net.h"
+#include "player.h"
+#include "radio_logic.h"
+#include "settings.h"
+#include "stations.h"
+#include "ui.h"
 
-static const char *TAG = "main";
+static const char *TAG = "twradio";
 
-static const demo_entry_t DEMOS[] = {
-    { .name = "Display", .enter = demo_display_enter, .exit = demo_display_exit,
-      .key = demo_display_key },
-    { .name = "Button", .enter = demo_button_enter, .exit = demo_button_exit,
-      .key = demo_button_key },
-    { .name = "Audio", .enter = demo_audio_enter, .exit = demo_audio_exit,
-      .key = demo_audio_key, .start = demo_audio_start, .stop = demo_audio_stop },
-    { .name = "Battery", .enter = demo_battery_enter, .exit = demo_battery_exit,
-      .key = demo_battery_key },
-    { .name = "Wi-Fi", .enter = demo_wifi_enter, .exit = demo_wifi_exit,
-      .key = demo_wifi_key, .start = demo_wifi_start, .stop = demo_wifi_stop },
-    { .name = "BLE", .enter = demo_ble_enter, .exit = demo_ble_exit,
-      .key = demo_ble_key, .start = demo_ble_start, .stop = demo_ble_stop },
-    { .name = "Low Power", .enter = demo_low_power_enter, .exit = demo_low_power_exit,
-      .key = demo_low_power_key, .start = demo_low_power_start, .stop = demo_low_power_stop },
-};
-#define DEMO_COUNT (sizeof(DEMOS) / sizeof(DEMOS[0]))
-#define INPUT_QUEUE_DEPTH 8
+#define QUEUE_DEPTH 16
+#define TICK_MS 500
+#define REPEAT_MS 220
+#define KEY_GUARD_MAX_US (10LL * 1000 * 1000)
 
 typedef struct {
-    bsp_btn_t btn;
-    bsp_btn_ev_t event;
-} input_event_t;
+    uint8_t in;        // rl_in_t
+    uint32_t session;  // player events only
+} msg_t;
 
-// 各外设初始化结果:失败的项在菜单里标 [FAIL] 且不允许进入。
-static bool s_ok[DEMO_COUNT];
-
-static lv_obj_t *s_menu_scr;
-static lv_obj_t *s_cards[DEMO_COUNT];
-static lv_obj_t *s_rows[DEMO_COUNT];
-static lv_obj_t *s_mascot;
-static demo_navigation_t s_navigation;
-static QueueHandle_t s_input_queue;
-static TaskHandle_t s_input_task;
+static QueueHandle_t s_queue;
 static volatile bool s_input_ready;
+static key_guard_t s_key_guard;
+static rl_t s_rl;
+static esp_timer_handle_t s_tick;
+static esp_timer_handle_t s_repeat;
+static volatile int s_repeat_btn = -1;
 
-static void menu_refresh(void) {
-    for (size_t i = 0; i < DEMO_COUNT; i++) {
-        lv_label_set_text_fmt(s_rows[i], "%s%s",
-                              DEMOS[i].name,
-                              s_ok[i] ? "" : "  [FAIL]");
-        ui_pixel_set_selected(s_cards[i], i == s_navigation.selected, s_ok[i]);
-        lv_obj_set_style_text_color(s_rows[i],
-            s_ok[i] ? lv_color_hex(UI_INK) : lv_color_hex(0x7A2020), 0);
-    }
+static uint32_t now_ms(void) {
+    return (uint32_t)(esp_timer_get_time() / 1000);
 }
 
-static void menu_build(void) {
-    s_menu_scr = ui_pixel_screen_create("FoloToy");
-
-    for (size_t i = 0; i < DEMO_COUNT; i++) {
-        int x = 11 + (int)(i % 2) * 112;
-        int y = 52 + (int)(i / 2) * 47;
-        s_cards[i] = ui_pixel_panel_create(s_menu_scr, x, y, 102, 40, UI_PAPER);
-        s_rows[i] = lv_label_create(s_cards[i]);
-        lv_obj_set_style_text_font(s_rows[i], &lv_font_montserrat_14, 0);
-        lv_obj_set_style_text_align(s_rows[i], LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_center(s_rows[i]);
-    }
-
-    s_mascot = ui_pixel_mascot_create(s_menu_scr, 101, 242);
-
-    menu_refresh();
-    lv_screen_load(s_menu_scr);
+static void enqueue(rl_in_t in, uint32_t session) {
+    if (!s_queue) return;
+    const msg_t m = { .in = (uint8_t)in, .session = session };
+    (void)xQueueSend(s_queue, &m, 0);
 }
 
-static void enter_menu(void) {
-    menu_build();
+// ------------------------------------------------------------------ inputs
+
+static void on_repeat(void *arg) {
+    (void)arg;
+    const int b = s_repeat_btn;
+    if (b == BSP_BTN_UP) enqueue(RL_IN_UP_HOLD, 0);
+    else if (b == BSP_BTN_DOWN) enqueue(RL_IN_DOWN_HOLD, 0);
 }
 
-static demo_nav_input_t navigation_input(bsp_btn_t btn, bsp_btn_ev_t event) {
-    if (event == BSP_BTN_LONG && btn == BSP_BTN_OK) return DEMO_NAV_INPUT_OK_LONG;
-    if (event != BSP_BTN_CLICK) return DEMO_NAV_INPUT_OTHER;
-    if (btn == BSP_BTN_UP) return DEMO_NAV_INPUT_UP_CLICK;
-    if (btn == BSP_BTN_DOWN) return DEMO_NAV_INPUT_DOWN_CLICK;
-    if (btn == BSP_BTN_OK) return DEMO_NAV_INPUT_OK_CLICK;
-    return DEMO_NAV_INPUT_OTHER;
-}
-
-static void process_input(const input_event_t *input) {
-    demo_nav_input_t nav_input = navigation_input(input->btn, input->event);
-
-    if (s_navigation.active >= 0) {
-        demo_nav_result_t result = demo_navigation_handle(&s_navigation, nav_input, true);
-        const demo_entry_t *demo = &DEMOS[result.index];
-        if (result.action == DEMO_NAV_ACTION_EXIT) {
-            esp_err_t e = demo->stop ? demo->stop() : ESP_OK;
-            if (e != ESP_OK) {
-                ESP_LOGE(TAG, "%s 页面停止失败: %s", demo->name, esp_err_to_name(e));
-                return;
-            }
-            if (!bsp_lvgl_lock(500)) return;
-            demo->exit();
-            demo_navigation_complete_exit(&s_navigation);
-            enter_menu();
-            bsp_lvgl_unlock();
-        } else if (result.action == DEMO_NAV_ACTION_FORWARD) {
-            demo->key(input->btn, input->event);
-        }
+// Runs on the shared esp_timer task: map and enqueue only.
+static void on_key(bsp_btn_t btn, bsp_btn_ev_t ev, void *user) {
+    (void)user;
+    const bool was_armed = s_key_guard.armed;
+    if (key_guard_consume(&s_key_guard, ev == BSP_BTN_RELEASE, esp_timer_get_time())) {
+        if (was_armed && !s_key_guard.armed) ESP_LOGI(TAG, "wake key released");
         return;
     }
+    if (!s_input_ready) return;
+    const rl_in_t click = btn == BSP_BTN_UP ? RL_IN_UP : (btn == BSP_BTN_DOWN ? RL_IN_DOWN : RL_IN_OK);
+    switch (ev) {
+    case BSP_BTN_CLICK:
+        enqueue(click, 0);
+        break;
+    case BSP_BTN_DOUBLE:
+        // Two quick presses on UP / DOWN move two stations; a double OK is one OK.
+        enqueue(click, 0);
+        if (btn != BSP_BTN_OK) enqueue(click, 0);
+        break;
+    case BSP_BTN_LONG:
+        if (btn == BSP_BTN_OK) {
+            enqueue(RL_IN_OK_LONG, 0);
+        } else {
+            // Volume: one step now, then repeat until the key is released.
+            enqueue(btn == BSP_BTN_UP ? RL_IN_UP_HOLD : RL_IN_DOWN_HOLD, 0);
+            s_repeat_btn = btn;
+            esp_timer_stop(s_repeat);
+            esp_timer_start_periodic(s_repeat, REPEAT_MS * 1000);
+        }
+        break;
+    case BSP_BTN_RELEASE:
+        if ((int)btn == s_repeat_btn) {
+            esp_timer_stop(s_repeat);
+            s_repeat_btn = -1;
+        }
+        break;
+    default:
+        break;
+    }
+}
 
-    if (nav_input == DEMO_NAV_INPUT_OTHER || nav_input == DEMO_NAV_INPUT_OK_LONG) return;
+static void on_tick(void *arg) {
+    (void)arg;
+    enqueue(RL_IN_TICK, 0);
+}
+
+// ------------------------------------------------------------- the radio
+
+#ifndef TW_RADIO_PREVIEW
+
+static rl_out_t s_boot_out;
+static volatile uint32_t s_session;
+
+static void on_net(net_event_t ev) {
+    static const rl_in_t MAP[] = {
+        [NET_EV_UP] = RL_IN_NET_UP,
+        [NET_EV_LOST] = RL_IN_NET_LOST,
+        [NET_EV_FAILED] = RL_IN_NET_FAILED,
+        [NET_EV_PHONE_JOINED] = RL_IN_PHONE_JOINED,
+        [NET_EV_SUBMIT] = RL_IN_SETUP_SUBMIT,
+    };
+    if ((size_t)ev < sizeof(MAP) / sizeof(MAP[0])) enqueue(MAP[ev], 0);
+}
+
+static void on_player(player_event_t ev, uint32_t session) {
+    if (session != s_session) return;  // from a stream that was already replaced
+    const rl_in_t in = ev == PLAYER_EV_PLAYING ? RL_IN_PLAYER_PLAYING
+                       : ev == PLAYER_EV_BUFFERING ? RL_IN_PLAYER_BUFFERING
+                                                   : RL_IN_PLAYER_ERROR;
+    enqueue(in, session);
+}
+
+static bool is_player_event(rl_in_t in) {
+    return in == RL_IN_PLAYER_BUFFERING || in == RL_IN_PLAYER_PLAYING || in == RL_IN_PLAYER_ERROR;
+}
+
+static void gather(ui_info_t *ui) {
+    memset(ui, 0, sizeof(*ui));
+    ui->ap_ssid = net_ap_ssid();
+    ui->trying_ssid = net_trying_ssid();
+    ui->sta_ok = net_sta_info(ui->sta_ssid, sizeof(ui->sta_ssid), ui->sta_ip, sizeof(ui->sta_ip), &ui->rssi);
+    player_stats_t st;
+    player_get_stats(&st);
+    memcpy(ui->codec, st.codec, sizeof(ui->codec));
+    ui->kbps = st.kbps;
+    ui->sample_rate = st.sample_rate;
+}
+
+// Carry out what rl_handle() asked for. Called without the LVGL lock.
+static void apply(const rl_out_t *o) {
+    if (o->volume) player_set_volume(s_rl.volume);
+    if (o->play) {
+        player_play(s_rl.station, ++s_session);
+    } else if (o->stop) {
+        player_stop(++s_session);
+    }
+    if (o->save && settings_save_player(s_rl.station, s_rl.volume) != ESP_OK) ESP_LOGW(TAG, "settings not saved");
+    if (o->portal_stop) net_portal_stop();
+    if (o->net_connect && net_connect_saved() != ESP_OK) enqueue(RL_IN_NET_FAILED, 0);
+    if (o->portal_start && net_portal_start() != ESP_OK) ESP_LOGE(TAG, "setup hotspot failed to start");
+}
+
+static void draw(const rl_out_t *o, bool periodic) {
+    if (!(o->redraw || o->refresh || periodic)) return;
+    ui_info_t info;
+    gather(&info);
     if (!bsp_lvgl_lock(500)) return;
-    demo_nav_result_t result = demo_navigation_handle(
-        &s_navigation, nav_input, s_ok[s_navigation.selected]);
-    if (result.action == DEMO_NAV_ACTION_REFRESH) {
-        menu_refresh();
-        ui_pixel_mascot_jump(s_mascot);
-    } else if (result.action == DEMO_NAV_ACTION_ENTER) {
-        const demo_entry_t *demo = &DEMOS[result.index];
-        ui_pixel_mascot_jump(s_mascot);
-        lv_obj_delete(s_menu_scr);
-        s_menu_scr = NULL;
-        s_mascot = NULL;
-        demo->enter();
-        bsp_lvgl_unlock();
-
-        esp_err_t e = demo->start ? demo->start() : ESP_OK;
-        if (e != ESP_OK) {
-            ESP_LOGE(TAG, "%s 页面启动失败: %s", demo->name, esp_err_to_name(e));
-        }
-        return;
-    }
+    if (o->redraw) ui_render(&s_rl, &info);
+    else ui_refresh(&s_rl, &info);
     bsp_lvgl_unlock();
 }
 
 static void input_task(void *arg) {
     (void)arg;
-    input_event_t input;
+    draw(&s_boot_out, true);
+    apply(&s_boot_out);
+    uint32_t ticks = 0;
+    msg_t m;
     for (;;) {
-        if (xQueueReceive(s_input_queue, &input, portMAX_DELAY) == pdTRUE) {
-            process_input(&input);
+        if (xQueueReceive(s_queue, &m, portMAX_DELAY) != pdTRUE) continue;
+        const rl_in_t in = (rl_in_t)m.in;
+        if (is_player_event(in) && m.session != s_session) continue;
+        const rl_out_t o = rl_handle(&s_rl, in, now_ms());
+        // Battery, Wi-Fi bars and the hint line refresh every two seconds.
+        const bool periodic = in == RL_IN_TICK && (++ticks % 4) == 0;
+        draw(&o, periodic);
+        apply(&o);
+        if (periodic && ticks % 40 == 0) {  // every 20 s
+            ESP_LOGI(TAG, "heap free %u, largest block %u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
         }
     }
 }
 
-static esp_err_t input_dispatch_init(void) {
-    s_input_queue = xQueueCreate(INPUT_QUEUE_DEPTH, sizeof(input_event_t));
-    if (!s_input_queue) return ESP_ERR_NO_MEM;
-    if (xTaskCreate(input_task, "demo_input", 4096, NULL, 5, &s_input_task) != pdPASS) {
-        vQueueDelete(s_input_queue);
-        s_input_queue = NULL;
-        return ESP_ERR_NO_MEM;
-    }
-    return ESP_OK;
+static void radio_start(void) {
+    char ssid[33], pass[65];
+    const bool have_creds = settings_load_wifi(ssid, pass);
+    memset(pass, 0, sizeof(pass));
+    uint32_t station, volume;
+    settings_load_player(&station, &volume);
+    ESP_LOGI(TAG, "saved Wi-Fi: %s, station %lu, volume %lu", have_creds ? "yes" : "no", (unsigned long)station,
+             (unsigned long)volume);
+
+    if (bsp_audio_init() != ESP_OK) ESP_LOGE(TAG, "audio init failed; the radio will be silent");
+    if (player_init(on_player) != ESP_OK) ESP_LOGE(TAG, "player init failed");
+    if (net_init(on_net) != ESP_OK) ESP_LOGE(TAG, "Wi-Fi init failed");
+
+    s_boot_out = rl_init(&s_rl, STATION_COUNT, station_sanitize(station), rl_volume_sanitize(volume), have_creds);
+    s_boot_out.redraw = true;
 }
 
-static void input_dispatch_deinit(void) {
-    s_input_ready = false;
-    if (s_input_task) {
-        vTaskDelete(s_input_task);
-        s_input_task = NULL;
-    }
-    if (s_input_queue) {
-        vQueueDelete(s_input_queue);
-        s_input_queue = NULL;
-    }
+#else  // TW_RADIO_PREVIEW ------------------------------------------------
+
+typedef struct {
+    rl_screen_t screen;
+    rl_play_t play;
+    rl_setup_t setup;
+    bool joined;
+    uint8_t station;
+    bool volume;
+    uint8_t menu;
+    uint8_t fails;
+} preview_t;
+
+static const preview_t PREVIEW[] = {
+    { .screen = RL_SCREEN_BOOT },
+    { .screen = RL_SCREEN_SETUP, .setup = RL_SETUP_WAITING },
+    { .screen = RL_SCREEN_SETUP, .setup = RL_SETUP_WAITING, .joined = true },
+    { .screen = RL_SCREEN_SETUP, .setup = RL_SETUP_TRYING, .joined = true },
+    { .screen = RL_SCREEN_SETUP, .setup = RL_SETUP_FAILED, .joined = true },
+    { .screen = RL_SCREEN_CONNECTING },
+    { .screen = RL_SCREEN_PLAYER, .play = RL_PLAY_BUFFERING, .station = 0 },
+    { .screen = RL_SCREEN_PLAYER, .play = RL_PLAY_PLAYING, .station = 0 },
+    { .screen = RL_SCREEN_PLAYER, .play = RL_PLAY_PLAYING, .station = 3, .volume = true },
+    { .screen = RL_SCREEN_PLAYER, .play = RL_PLAY_PAUSED, .station = 8 },
+    { .screen = RL_SCREEN_PLAYER, .play = RL_PLAY_RETRY_WAIT, .station = 6, .fails = 3 },
+    { .screen = RL_SCREEN_PLAYER, .play = RL_PLAY_NO_NET, .station = 11 },
+    { .screen = RL_SCREEN_MENU, .menu = 0 },
+    { .screen = RL_SCREEN_MENU, .menu = 1 },
+    { .screen = RL_SCREEN_ABOUT, .play = RL_PLAY_PLAYING, .station = 3 },
+};
+
+static void preview_fill(size_t step, ui_info_t *ui) {
+    const preview_t *p = &PREVIEW[step % (sizeof(PREVIEW) / sizeof(PREVIEW[0]))];
+    memset(&s_rl, 0, sizeof(s_rl));
+    s_rl.station_count = STATION_COUNT;
+    s_rl.screen = p->screen;
+    s_rl.play = p->play;
+    s_rl.setup = p->setup;
+    s_rl.phone_joined = p->joined;
+    s_rl.station = p->station;
+    s_rl.volume = 65;
+    s_rl.volume_shown = p->volume;
+    s_rl.menu_sel = p->menu;
+    s_rl.fail_streak = p->fails;
+    s_rl.have_creds = p->setup == RL_SETUP_FAILED;
+
+    memset(ui, 0, sizeof(*ui));
+    ui->ap_ssid = "台灣電台-6724";
+    // A Wi-Fi name with a character outside the font shows the "?" policy.
+    ui->trying_ssid = p->screen == RL_SCREEN_CONNECTING ? "Home-WiFi-2G" : "我家的Wi-Fi\xF0\x9F\x93\xB6";
+    ui->sta_ok = p->play != RL_PLAY_NO_NET && p->screen != RL_SCREEN_SETUP;
+    strcpy(ui->sta_ssid, "Home-WiFi-2G");
+    strcpy(ui->sta_ip, "192.168.1.23");
+    ui->rssi = -58;
+    strcpy(ui->codec, "AAC");
+    ui->kbps = 48;
+    ui->sample_rate = 44100;
 }
 
-// Waking from deep sleep by key reboots the chip while that key is still held: the
-// button component starts a few hundred milliseconds later, registers a press that
-// is already down, and grades it a long press once it has been down for its
-// threshold (500 ms here), so an unintended action fires almost immediately. Drop
-// key actions until that press comes up; the deadline is only a safety net so a
-// stuck key cannot leave the pad dead. The state machine lives in key_guard.h so it
-// can be unit-tested without the rest of the demo.
-#define KEY_GUARD_MAX_US (10LL * 1000 * 1000)
-static key_guard_t s_key_guard;
-
-// button callbacks run on the shared esp_timer task; enqueue only and return immediately.
-static void on_key(bsp_btn_t btn, bsp_btn_ev_t ev, void *user) {
-    (void)user;
-    // Consume the guard before the readiness check: a release can arrive after the
-    // post-init voltage sample but before input dispatch is ready, and dropping it
-    // here would leave the guard armed to swallow the next real press.
-    const bool was_armed = s_key_guard.armed;
-    if (key_guard_consume(&s_key_guard, ev == BSP_BTN_RELEASE, esp_timer_get_time())) {
-        // The release and the deadline both arrive on this task; log the disarm
-        // transition once it happens.
-        if (was_armed && !s_key_guard.armed) {
-            ESP_LOGI(TAG, "唤醒键已松手,按键恢复响应");
+static void input_task(void *arg) {
+    (void)arg;
+    size_t step = 0;
+    ui_info_t info;
+    uint32_t ticks = 0;
+    preview_fill(step, &info);
+    if (bsp_lvgl_lock(1000)) {
+        ui_render(&s_rl, &info);
+        bsp_lvgl_unlock();
+    }
+    msg_t m;
+    for (;;) {
+        if (xQueueReceive(s_queue, &m, portMAX_DELAY) != pdTRUE) continue;
+        const rl_in_t in = (rl_in_t)m.in;
+        const bool key = in == RL_IN_UP || in == RL_IN_DOWN || in == RL_IN_OK || in == RL_IN_OK_LONG;
+        if (key) {
+            step++;
+            preview_fill(step, &info);
+            ESP_LOGI(TAG, "preview step %u", (unsigned)(step % (sizeof(PREVIEW) / sizeof(PREVIEW[0]))));
+        } else if (in != RL_IN_TICK || (++ticks % 4) != 0) {
+            continue;
         }
-        return;
+        if (!bsp_lvgl_lock(500)) continue;
+        if (key) ui_render(&s_rl, &info);
+        else ui_refresh(&s_rl, &info);
+        bsp_lvgl_unlock();
     }
-    if (!s_input_ready || !s_input_queue) return;
-    const input_event_t input = { .btn = btn, .event = ev };
-    (void)xQueueSend(s_input_queue, &input, 0);
 }
+
+static void radio_start(void) {
+    ESP_LOGW(TAG, "PREVIEW build: fake screens, no network, no audio");
+}
+
+#endif  // TW_RADIO_PREVIEW
 
 void app_main(void) {
-    ESP_LOGI(TAG, "FoloToy AI Passport BSP demo 启动");
+    ESP_LOGI(TAG, "Taiwan radio %s start", TW_RADIO_VERSION);
     const uint32_t wake_causes = esp_sleep_get_wakeup_causes();
-    if (wake_causes & ~(1u << ESP_SLEEP_WAKEUP_UNDEFINED)) {
-        ESP_LOGI(TAG, "休眠唤醒原因位图: 0x%02x", (unsigned)wake_causes);
-    }
-    // 按键唤醒时,那颗键在整个启动期间还按着。先挡住它的动作(见 on_key)。
     if (wake_causes & (1u << ESP_SLEEP_WAKEUP_GPIO)) {
         key_guard_arm(&s_key_guard, esp_timer_get_time(), KEY_GUARD_MAX_US);
-        ESP_LOGI(TAG, "按键唤醒:先屏蔽按键动作,直到那颗键松手");
     }
 
+    ESP_ERROR_CHECK(settings_init());
     bsp_i2c_init();
-    bsp_i2c_scan();
-
-    // 屏幕是本 demo 的 UI 载体,失败就没有菜单可言 —— 打清楚日志后退出,
-    // 不做"串口菜单"降级(那会让本文件复杂一倍,违背参考示例的初衷)。
     if (bsp_display_init() != ESP_OK || !bsp_lvgl_init()) {
-        ESP_LOGE(TAG, "显示/LVGL 初始化失败,demo 无法继续。"
-                      "检查 SPI 接线(MOSI=%d SCLK=%d CS=%d DC=%d BL=%d)",
-                 BSP_LCD_MOSI, BSP_LCD_SCLK, BSP_LCD_CS, BSP_LCD_DC, BSP_LCD_BL);
+        ESP_LOGE(TAG, "display init failed (MOSI=%d SCLK=%d CS=%d DC=%d BL=%d)", BSP_LCD_MOSI, BSP_LCD_SCLK,
+                 BSP_LCD_CS, BSP_LCD_DC, BSP_LCD_BL);
         return;
     }
-    bsp_display_backlight(100);
-
-    demo_navigation_init(&s_navigation, DEMO_COUNT);
-
-    // 其余外设单项失败不阻塞:菜单里标 [FAIL],其他项照常可测。
-    s_ok[0] = true;                                   // Display 已确认可用
-    esp_err_t input_err = input_dispatch_init();
-    esp_err_t button_err = input_err == ESP_OK
-                         ? bsp_button_init(on_key, NULL)
-                         : ESP_ERR_INVALID_STATE;
-    s_ok[1] = input_err == ESP_OK && button_err == ESP_OK;
-    if (input_err != ESP_OK) {
-        ESP_LOGE(TAG, "按键事件任务创建失败: %s", esp_err_to_name(input_err));
-    } else if (button_err != ESP_OK) {
-        ESP_LOGE(TAG, "按键初始化失败: %s", esp_err_to_name(button_err));
-        input_dispatch_deinit();
-    } else if (s_key_guard.armed) {
-        // 若唤醒键在按键驱动启动前就已松手,组件不会产生 release 事件,守卫会一直
-        // 拦到兜底。初始化完成后按真实电压同步一次:已松手立即撤防。
-        const bool released = bsp_button_read_mv() >= BSP_BTN_MV_RELEASED_MIN;
-        key_guard_sync_released(&s_key_guard, released);
-        if (!s_key_guard.armed) {
-            ESP_LOGI(TAG, "唤醒键在按键驱动启动前已松手,提前撤防");
-        }
-    }
-    s_ok[2] = (bsp_audio_init() == ESP_OK);
-    s_ok[3] = (bsp_battery_init() == ESP_OK);
-    s_ok[4] = true;                                    // 页面内按需初始化并显示错误
-    s_ok[5] = true;
-    s_ok[6] = true;
-
     if (bsp_lvgl_lock(1000)) {
-        enter_menu();
+        ui_init();
         bsp_lvgl_unlock();
-        s_input_ready = true;
+    }
+    bsp_display_backlight(100);
+    if (bsp_battery_init() != ESP_OK) ESP_LOGW(TAG, "fuel gauge unavailable; battery hidden");
+
+    s_queue = xQueueCreate(QUEUE_DEPTH, sizeof(msg_t));
+    if (!s_queue) {
+        ESP_LOGE(TAG, "input queue allocation failed");
+        return;
+    }
+    radio_start();
+
+    const esp_timer_create_args_t rargs = { .callback = on_repeat, .name = "vol_repeat" };
+    if (esp_timer_create(&rargs, &s_repeat) != ESP_OK) ESP_LOGE(TAG, "volume repeat timer failed");
+    if (bsp_button_init(on_key, NULL) != ESP_OK) {
+        ESP_LOGE(TAG, "button init failed");
+    } else if (s_key_guard.armed) {
+        key_guard_sync_released(&s_key_guard, bsp_button_read_mv() >= BSP_BTN_MV_RELEASED_MIN);
     }
 
-    ESP_LOGI(TAG, "就绪:Display=%d Button=%d Audio=%d Battery=%d",
-             s_ok[0], s_ok[1], s_ok[2], s_ok[3]);
+    if (xTaskCreate(input_task, "radio_input", 6144, NULL, 3, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "input task creation failed");
+        return;
+    }
+    s_input_ready = true;
+
+    const esp_timer_create_args_t targs = { .callback = on_tick, .name = "radio_tick" };
+    if (esp_timer_create(&targs, &s_tick) == ESP_OK) esp_timer_start_periodic(s_tick, TICK_MS * 1000);
 }

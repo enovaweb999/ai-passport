@@ -1,4 +1,9 @@
 # Name,   Type, SubType, Offset,   Size,     Flags
+# Taiwan radio: a 4 MB app (the radio is about 2.5 MB) and nothing else.
+# Everything from 0x410000 to the end of Flash is left out on purpose: the
+# factory layout of the badge keeps cardid (device identity, 0x410000),
+# storage, netcfg and the recovery installer there. tests/test_tw_partitions.py
+# enforces that boundary.
 nvs,      data, nvs,     0x9000,   0x6000,
 phy_init, data, phy,     0xf000,   0x1000,
-factory,  app,  factory, 0x10000,  0x7f0000,
+factory,  app,  factory, 0x10000,  0x400000,
